@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local LoRa Telemetry</title>
+  <style>
+    body { background-color: #0d1117; color: #c9d1d9; font-family: monospace; text-align: center; margin: 0; padding: 20px; }
+    h2 { color: #58a6ff; letter-spacing: 1px; margin-bottom: 5px; }
+    
+    /* Tombol USB */
+    button { background-color: #238636; color: white; border: none; padding: 10px 20px; font-size: 16px; font-family: inherit; border-radius: 6px; cursor: pointer; margin-bottom: 20px; font-weight: bold; }
+    button:hover { background-color: #2ea043; }
+    button:disabled { background-color: #21262d; color: #8b949e; cursor: not-allowed; }
+    
+    /* Layout */
+    .chart-container { display: flex; justify-content: center; flex-wrap: wrap; gap: 15px; margin-bottom: 20px; }
+    .chart-box { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 10px; }
+    .chart-title { font-size: 1em; color: #8b949e; margin-bottom: 5px; }
+    canvas { background: #0d1117; border-radius: 4px; border: 1px solid #21262d; }
+    
+    .table-wrapper { max-width: 950px; margin: 0 auto; background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }
+    .table-scroll { max-height: 300px; overflow-y: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9em; }
+    th, td { padding: 8px; border-bottom: 1px solid #21262d; text-align: center; }
+    th { background: #21262d; color: #58a6ff; position: sticky; top: 0; z-index: 10; }
+    tr:hover { background-color: #1f2428; }
+  </style>
+</head>
+<body>
+  <h2>LOCAL LORA MONITORING</h2>
+  <div>
+    <button id="connectBtn">🔌 Connect to ESP32 (USB)</button>
+    <span id="conn_status" style="margin-left: 10px; color:#8b949e;">Status: Disconnected</span>
+  </div>
+
+  <div class="chart-container">
+    <div class="chart-box">
+      <div class="chart-title" style="color: #3fb950;">VOLTAGE (V)</div>
+      <canvas id="chartV" width="280" height="150"></canvas>
+    </div>
+    <div class="chart-box">
+      <div class="chart-title" style="color: #79c0ff;">CURRENT (mA)</div>
+      <canvas id="chartI" width="280" height="150"></canvas>
+    </div>
+    <div class="chart-box">
+      <div class="chart-title" style="color: #ff7b72;">POWER (mW)</div>
+      <canvas id="chartP" width="280" height="150"></canvas>
+    </div>
+  </div>
+
+  <div class="table-wrapper">
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>No.</th>
+            <th>RX Time</th>
+            <th>TX Time</th>
+            <th>Volt (V)</th>
+            <th>Curr (mA)</th>
+            <th>Power (mW)</th>
+            <th>RSSI</th>
+            <th>SNR</th>
+          </tr>
+        </thead>
+        <tbody id="logBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    let port, reader, inputDone, inputStream;
+    let vData = [], iData = [], pDataArr = [];
+    const MAX_POINTS = 30;
+
+    // Cek apakah browser mendukung Web Serial
+    if (!("serial" in navigator)) {
+      alert("Browser Anda tidak mendukung Web Serial API. Gunakan Google Chrome atau Edge berbasis Chromium.");
+      document.getElementById("connectBtn").disabled = true;
+    }
+
+    document.getElementById('connectBtn').addEventListener('click', async () => {
+      try {
+        port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 }); 
+        
+        document.getElementById("connectBtn").disabled = true;
+        document.getElementById("connectBtn").innerText = "Connected";
+        document.getElementById("conn_status").innerHTML = `<span style="color:#3fb950;">Membaca Port Serial...</span>`;
+
+        const decoder = new TextDecoderStream();
+        inputDone = port.readable.pipeTo(decoder.writable);
+        inputStream = decoder.readable;
+        reader = inputStream.getReader();
+
+        readLoop();
+      } catch (err) {
+        console.error("Gagal membuka port:", err);
+        document.getElementById("conn_status").innerHTML = `<span style="color:#ff7b72;">Akses USB Ditolak/Gagal</span>`;
+      }
+    });
+
+    async function readLoop() {
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (value) {
+          buffer += value;
+          let lines = buffer.split('\n');
+          buffer = lines.pop(); 
+
+          for (let line of lines) {
+            line = line.trim();
+            if (line.startsWith("{") && line.endsWith("}")) {
+              parseESP32Data(line);
+            }
+          }
+        }
+        if (done) { reader.releaseLock(); break; }
+      }
+    }
+
+    function parseESP32Data(jsonString) {
+      try {
+        let data = JSON.parse(jsonString);
+        
+        if (data.payload) {
+          let parts = data.payload.split(';');
+          let pData = {};
+          parts.forEach(p => { let kv = p.split('='); pData[kv[0]] = kv[1]; });
+
+          if (pData.c) {
+            document.getElementById("conn_status").innerHTML = `Menangkap Transmisi TX #<span style="color:#79c0ff;">${pData.c}</span>`;
+
+            // Update Array Grafik
+            vData.push(parseFloat(pData.v)); if(vData.length > MAX_POINTS) vData.shift();
+            iData.push(parseFloat(pData.i)); if(iData.length > MAX_POINTS) iData.shift();
+            pDataArr.push(parseFloat(pData.p)); if(pDataArr.length > MAX_POINTS) pDataArr.shift();
+
+            // Gambar Ulang Grafik
+            drawLineChart("chartV", vData, "#3fb950");
+            drawLineChart("chartI", iData, "#79c0ff");
+            drawLineChart("chartP", pDataArr, "#ff7b72");
+
+            // Tambah baris tabel (Kolom No. mengambil dari variabel counter TX "pData.c")
+            let tbody = document.getElementById("logBody");
+            let tr = document.createElement("tr");
+            tr.innerHTML = `
+              <td style="font-weight:bold; color:#e6edf3;">${pData.c}</td>
+              <td style="color:#8b949e;">${data.time}</td>
+              <td style="color:#d2a8ff;">${pData.ts}</td>
+              <td>${pData.v}</td>
+              <td>${pData.i}</td>
+              <td>${pData.p}</td>
+              <td style="color:#79c0ff;">${data.rssi}</td>
+              <td style="color:#8b949e;">${data.snr}</td>
+            `;
+            tbody.insertBefore(tr, tbody.firstChild);
+          }
+        }
+      } catch(e) { /* Abaikan baris serial yang corrupt atau bukan JSON */ }
+    }
+
+    function drawLineChart(canvasId, data, color) {
+      const c = document.getElementById(canvasId);
+      const ctx = c.getContext("2d");
+      const w = c.width, h = c.height;
+      ctx.clearRect(0, 0, w, h);
+      if(data.length === 0) return;
+      
+      let maxVal = Math.max(...data);
+      let minVal = Math.min(...data);
+      let range = maxVal - minVal;
+      if(range === 0) range = 1; 
+
+      ctx.beginPath();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = "round";
+      
+      let stepX = w / (MAX_POINTS - 1);
+      let startX = w - (data.length * stepX); 
+      
+      for(let i=0; i<data.length; i++) {
+        let x = startX + (i * stepX);
+        let y = h - 20 - ((data[i] - minVal) / range) * (h - 40); 
+        if(i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      ctx.fillStyle = "#8b949e";
+      ctx.font = "10px monospace";
+      ctx.fillText(maxVal.toFixed(1), 5, 15);
+      ctx.fillText(minVal.toFixed(1), 5, h - 5);
+      ctx.fillStyle = color;
+      ctx.font = "bold 14px monospace";
+      ctx.fillText(data[data.length-1].toFixed(2), w - 45, 15);
+    }
+  </script>
+</body>
+</html>
